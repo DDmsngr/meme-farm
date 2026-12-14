@@ -1,3 +1,4 @@
+import { blockedImage, forbidden, normalize, safeMedia } from './filter.mjs';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile, unlink } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -8,11 +9,11 @@ import phash from 'sharp-phash';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEDUP_PATH = path.resolve(__dirname, '..', 'dedup.json');
-const DEDUP_LIMIT = 20000;
-const DEDUP_TTL_SEC = 5 * 24 * 3600; // 5 суток
+const DEDUP_LIMIT = 50000;
+const DEDUP_TTL_SEC = 30 * 24 * 3600;
 const EMB_PATH = path.resolve(__dirname, '..', 'embeddings.json');
 const EMB_LIMIT = 3000;
-const EMB_TTL_SEC = 5 * 24 * 3600; // 5 суток
+const EMB_TTL_SEC = 30 * 24 * 3600;
 const CLIP_THRESHOLD = 0.90; // cosine similarity, ≥ значит семантический дубль
 
 const SUBREDDITS = ['Pikabu', 'ANormalDayInRussia'];
@@ -1415,9 +1416,13 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
       continue;
     }
 
+    if (forbidden(post.title)) continue;
     const cleanTitle = stripChannelSignature(post.title || '');
     if (cleanTitle !== post.title) post = { ...post, title: cleanTitle };
 
+    const normalized = normalize(post.title);
+    const titleKey = normalized.length >= 32 ? 'title:' + md5(normalized) : null;
+    if (titleKey && dedup.has(titleKey)) continue;
     const adHits = detectAd(post.title);
     if (adHits) {
       console.log(`skip ad [${adHits.join(', ')}]: ${post.title.slice(0, 60)}`);
@@ -1444,6 +1449,7 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
       const text = truncate(body, TG_MESSAGE_LIMIT);
       console.log(`posting ${label} 💬 · ${post.ups} · ${post.title.slice(0, 80)}`);
       await sendMessage(text, null);
+      if (titleKey) dedup.add(titleKey);
       dedup.add(urlHash);
       dedup.add(post.id);
       return true;
@@ -1476,6 +1482,7 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
         for (const fr of frames) {
           try { phashHashes.push(await computePhash(fr)); } catch {}
         }
+        if (!phashHashes.length || phashHashes.some(blockedImage)) continue;
         const matches = phashHashes.filter((ph) => findVisualDuplicate(ph, dedup)).length;
         // ≥2 совпадения из 5 кадров → тот же ролик (случайное совпадение маловероятно).
         // Для короткого видео с 1 кадром — как раньше, 1 совпадение = дубль.
@@ -1486,8 +1493,10 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
           dedup.add(vidHash);
           continue;
         }
+        if (!await safeMedia(frames)) continue;
       } catch (e) {
-        console.warn('video phash failed, md5-only:', e.message);
+        console.warn('video phash failed:', e.message);
+        continue;
       }
       let videoClipEmb = null;
       if (firstFrame && embeddings) {
@@ -1506,9 +1515,11 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
           post = { ...post, title: gen };
         }
       }
+      if (forbidden(post.title)) continue;
       const { head, tail } = makeCaptionParts(post, themedPrefix);
       console.log(`posting ${label} 📹 · ${post.ups} · ${post.title.slice(0, 60)} · ${(vid.buf.length / 1024 / 1024).toFixed(1)}MB${tail ? ` · +tail ${tail.length}` : ''}`);
       const sent = await sendVideo(vid.buf, head);
+      if (titleKey) dedup.add(titleKey);
       await postTail(sent, tail);
       dedup.add(urlHash);
       dedup.add(vidHash);
@@ -1539,14 +1550,14 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
         console.log(`album ${post.id}: only ${buffers.length} usable, falling back to single`);
       } else {
         const firstHash = md5(buffers[0].buf);
-        if (dedup.has(firstHash)) {
+        if (buffers.some(b => dedup.has(md5(b.buf)))) {
           dedup.add(urlHash);
           continue;
         }
-        let phashHash = '';
+        let albumHashes;
         try {
-          phashHash = await computePhash(buffers[0].buf);
-          if (findVisualDuplicate(phashHash, dedup)) {
+          albumHashes = await Promise.all(buffers.map(b => computePhash(b.buf)));
+          if (albumHashes.some(h => blockedImage(h) || findVisualDuplicate(h, dedup))) {
             console.log(`skip album ${post.id}: visual duplicate`);
             dedup.add(urlHash);
             dedup.add(firstHash);
@@ -1554,7 +1565,9 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
           }
         } catch (e) {
           console.warn('album phash failed:', e.message);
+          continue;
         }
+        if (!await safeMedia(buffers.map(b => b.buf))) continue;
         let albumClipEmb = null;
         if (embeddings) {
           albumClipEmb = await fetchClipEmbedding(buffers[0].buf);
@@ -1572,9 +1585,11 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
             post = { ...post, title: gen };
           }
         }
+        if (forbidden(post.title)) continue;
         const { head, tail } = makeCaptionParts(post, themedPrefix);
         console.log(`posting ${label} 📸×${buffers.length} · ${post.ups} · ${post.title.slice(0, 60)}${tail ? ` · +tail ${tail.length}` : ''}`);
         const sent = await sendMediaGroup(buffers, head);
+        if (titleKey) dedup.add(titleKey);
         await postTail(sent, tail);
         dedup.add(urlHash);
         dedup.add(firstHash);
@@ -1586,7 +1601,7 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
         }
         dedup.add(post.id);
         if (tgFid) dedup.add(tgFid);
-        if (phashHash) dedup.add(phashHash);
+        for (const h of albumHashes) dedup.add(h);
         if (albumClipEmb && embeddings) {
           embeddings.push({ e: embToBase64(albumClipEmb), ts: Math.floor(Date.now() / 1000) });
         }
@@ -1615,16 +1630,18 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
     let phashHash = '';
     try {
       phashHash = await computePhash(img.buf);
-      if (findVisualDuplicate(phashHash, dedup)) {
+      if (blockedImage(phashHash) || findVisualDuplicate(phashHash, dedup)) {
         console.log(`skip ${post.url}: visual duplicate`);
         dedup.add(urlHash);
         dedup.add(imgHash);
         continue;
       }
     } catch (e) {
-      console.warn('phash failed, falling back to md5-only:', e.message);
+      console.warn('phash failed:', e.message);
+      continue;
     }
 
+    if (!await safeMedia([img.buf])) continue;
     let photoClipEmb = null;
     if (embeddings) {
       photoClipEmb = await fetchClipEmbedding(img.buf);
@@ -1644,9 +1661,11 @@ async function tryPost(candidates, dedup, themedPrefix, embeddings) {
       }
     }
 
+    if (forbidden(post.title)) continue;
     const { head, tail } = makeCaptionParts(post, themedPrefix);
     console.log(`posting ${label} · ${post.ups} ups · ${post.title.slice(0, 60)}${tail ? ` · +tail ${tail.length}` : ''}`);
     const sent = await sendPhoto(img.buf, img.ctype, head);
+    if (titleKey) dedup.add(titleKey);
     await postTail(sent, tail);
 
     dedup.add(urlHash);
